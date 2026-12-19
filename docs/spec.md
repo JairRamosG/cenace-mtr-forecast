@@ -23,11 +23,12 @@
 
 ---
 
-## 3. Arquitectura de Infraestructura (AWS v4 — Sin NAT Gateway)
+## 3. Arquitectura de Infraestructura (AWS v5 — Sin NAT Gateway)
 
 ### 3.1 Entorno Local y CI/CD
 - **Desarrollo local:** Linux Mint, gestión de dependencias con `uv` (`pyproject.toml`), pruebas unitarias con `pytest`, despliegue de infraestructura con **AWS CDK** e inicio de sesión vía **IAM Identity Center (SSO / `AWS_PROFILE`)**.
 - **CI/CD:** **GitHub Actions** con autenticación **OIDC** (sin llaves estáticas) para *build & push* de imágenes Docker hacia **Amazon ECR**.
+- **Organización CDK:** Stacks independientes `core/state` (S3, IAM, Lambda/EventBridge), `private network/compute` y `public-demo` (ALB + Serving), que permiten destruir el demo sin afectar datos ni otros stacks.
 
 ### 3.2 Capa de Ingesta (Fuera de la VPC)
 - **Amazon EventBridge:** Reglas programadas (*cron*) para ingesta diaria y evaluación de *drift*.
@@ -42,15 +43,17 @@
   - **S3 Gateway Endpoint** (acceso privado y gratuito al bucket `cenace-mtr-ml`).
   - **Interface Endpoints (PrivateLink):** `ecr.api`, `ecr.dkr` y **Secrets Manager / Parameter Store**.
 
-### 3.4 Cómputo Privado (ECS Fargate — CPU Multinúcleo)
-- **`Training Task`:** Entrena y compara los 24 horizontes directos (ElasticNet vs. XGBoost), registra experimentos en MLflow y guarda artefactos en `artifacts/`.
-- **`Monitoring Task`:** Ejecuta **Evidently** para evaluar *data drift* y degradación de métricas. Si se cumplen criterios, dispara reentrenamiento con *cooldown* o envía alerta a SNS.
-- **`MLflow Server`:** Servidor privado bajo demanda con almacenamiento de artefactos en S3.
-- **`Serving Service`:** API en **FastAPI** que carga los 24 modelos desde `s3://cenace-mtr-ml/artifacts/` y expone endpoints JSON detrás del ALB.
+### 3.4 Cómputo Privado (ECS Fargate + EC2 On-Demand)
+- **ECS Fargate (CPU multinúcleo):**
+  - **`Training Task`:** Entrena y compara los 24 horizontes directos (ElasticNet vs. XGBoost), registra experimentos en MLflow y guarda artefactos en `artifacts/`.
+  - **`Monitoring Task`:** Ejecuta **Evidently** para evaluar *data drift* y degradación de métricas. Si se cumplen criterios, dispara reentrenamiento con *cooldown* o envía alerta a SNS.
+  - **`Serving Service`:** API en **FastAPI** que carga los 24 modelos desde `s3://cenace-mtr-ml/artifacts/` y expone endpoints JSON detrás del ALB.
+- **`MLflow Server` (EC2 privada on-demand):** Instancia **EC2 pequeña** en subred privada, sin IP pública, bajo demanda, con volumen **EBS de 10–20 GB**. Usa **SQLite** como *backend store* sobre el volumen EBS (escritor único, *rollback journal*) y mantiene los artefactos en `s3://cenace-mtr-ml/artifacts/`; respaldo mediante *snapshots* de EBS. No forma parte de ECS Fargate.
 
 ### 3.5 Exposición Pública (Frontend)
 - **AWS Amplify:** Hosting y CI/CD conectado a Git para el frontend (React / Next.js).
 - **Flujo público:** `Usuarios -> Amplify -> ALB (HTTPS/443 + CORS) -> FastAPI (ECS Fargate)`.
+- **Solo para demos:** El **ALB + `Serving Service`** se despliegan únicamente durante demos y se destruyen al terminar. Al recrear el ALB cambia su DNS, por lo que Amplify debe actualizar la variable de entorno con la URL de la API o usarse un dominio estable (p. ej., Route53 alias).
 - **Alcance v1:** Sin Amazon Cognito en esta primera versión.
 
 ### 3.6 Plano de Administración y Observabilidad (Privado)
@@ -74,4 +77,7 @@
 ---
 
 ## 5. Requisitos No Funcionales y Restricciones
-1. **Seguridad:** Cero puertos SSH (22) expuestos; credenciales y *tokens* únicamente en **Secrets Manager / Parameter Store**R
+1. **Seguridad:** Cero puertos SSH (22) expuestos; credenciales y *tokens* únicamente en **Secrets Manager / Parameter Store**; OIDC en GitHub Actions.
+2. **Control de costos:** Prohibido añadir NAT Gateway; el *stack* público de demo (ALB + Serving) se destruye fuera de demos (el ALB no tiene estado "apagado" y factura por hora; su cambio de DNS se maneja en Amplify o con dominio estable). El `MLflow Server` usa una EC2 on-demand. Como los VPC Interface Endpoints facturan por hora mientras existen, destruir el stack de red/cómputo privado (junto con sus endpoints) permite un costo casi nulo en reposo; el **S3 Gateway Endpoint** es gratuito.
+3. **Calidad de código:** Cobertura con `pytest` para transformaciones de features, contratos de la API y lógica de selección/entrenamiento de modelos.
+4. **Portabilidad local:** Todo el desarrollo, *testing* y *linting* debe ejecutarse en CPU mediante `uv run` (sin requerir GPU/CUDA).

@@ -12,6 +12,8 @@ Este documento consolida las decisiones arquitectónicas vigentes del proyecto *
 | ADR-002 | Topología AWS sin NAT Gateway (Lambda fuera de VPC + VPC Endpoints) | Aceptado | 2026-12-19 |
 | ADR-003 | Frontend en AWS Amplify con CI/CD desde Git (sin Cognito en v1) | Aceptado | 2026-12-19 |
 | ADR-004 | Plano de administración con Grafana OSS en EC2 privada vía SSM | Aceptado | 2026-12-19 |
+| ADR-005 | MLflow Server en EC2 privada con EBS + SQLite como backend store | Aceptado | 2026-12-19 |
+| ADR-006 | Modo demo: stack público apagado/destruido fuera de demos y stacks CDK separados | Aceptado | 2026-12-19 |
 
 ---
 
@@ -29,7 +31,7 @@ Este documento consolida las decisiones arquitectónicas vigentes del proyecto *
 
 ## ADR-002: Topología AWS sin NAT Gateway (Lambda fuera de VPC + VPC Endpoints)
 * **Estado:** Aceptado (2026-12-19)
-* **Contexto:** Las tareas de ECS Fargate (`Training Task`, `Monitoring Task`, `MLflow Server` y `Serving Service`) deben vivir en subredes privadas, pero la ingesta diaria necesita salir a internet hacia las APIs de CENACE y clima. Un NAT Gateway genera un costo fijo mensual innecesario para un proyecto de portafolio.
+* **Contexto:** Las tareas de ECS Fargate (`Training Task`, `Monitoring Task` y `Serving Service`) deben vivir en subredes privadas, pero la ingesta diaria necesita salir a internet hacia las APIs de CENACE y clima. Un NAT Gateway genera un costo fijo mensual innecesario para un proyecto de portafolio.
 * **Decisión:** Desplegar la **`Ingestion Function` (AWS Lambda)** **fuera de la VPC** para obtener salida HTTPS directa hacia internet, y mantener el cómputo de ECS Fargate en subred privada utilizando únicamente **S3 Gateway Endpoint** e **Interface Endpoints (PrivateLink)** para **ECR** (`ecr.api`, `ecr.dkr`) y **Secrets Manager / Parameter Store**.
 * **Alternativas consideradas:**
   * *Lambda o ECS saliendo por NAT Gateway:* Descartado por costo fijo mensual y complejidad operativa innecesaria.
@@ -62,3 +64,31 @@ Este documento consolida las decisiones arquitectónicas vigentes del proyecto *
 * **Consecuencias:**
   * *Ventajas:* Costo de licencia $0 (Grafana OSS), aislamiento total respecto al *stack* de inferencia y superficie de ataque mínima al no exponer puertos ni IPs públicas.
   * *Trade-offs:* Requiere abrir el túnel SSM desde la CLI local cada vez que se quiera consultar el panel y gestionar los permisos IAM de la instancia EC2 hacia CloudWatch y Athena.
+
+---
+
+## ADR-005: MLflow Server en EC2 privada con EBS + SQLite como backend store
+* **Estado:** Aceptado (2026-12-19)
+* **Contexto:** El `MLflow Server` formaba parte de ECS Fargate y necesita un *backend store* para metadatos de experimentos y un *artifact store* en S3 (`artifacts/`). Se evaluó cómo persistir el *backend store* sin costo fijo innecesario para un proyecto de portafolio: SQLite sobre EFS/NFS en Fargate es riesgoso (bloqueos/`fsync` en sistema de archivos de red y WAL no soportado sobre *network filesystems*), el almacenamiento EBS adjunto a tareas Fargate es efímero, y RDS administrado agrega costo fijo y complejidad innecesarios para este alcance.
+* **Decisión:** Ejecutar MLflow en una instancia **EC2 pequeña privada** (sin IP pública, bajo demanda) con un volumen **EBS de 10–20 GB** adjunto. Usar **SQLite** como *backend store* sobre el volumen EBS local (escritor único, *rollback journal*) y mantener el *artifact store* en S3 (`artifacts/`). Respaldar el volumen con *snapshots* de EBS antes de modificarlo y de forma periódica. Retirar `MLflow Server` de **ECS Fargate**: `Training Task`, `Monitoring Task` y `Serving Service` permanecen en Fargate. MLflow puede seguir containerizado/dockerizado si conviene, pero su host es la EC2 privada con EBS. Mantener sincronizados `architecture.md`, `spec.md`, el backlog y el diagrama `v5`.
+* **Alternativas consideradas:**
+  * *SQLite sobre EFS/NFS con MLflow en Fargate:* Descartado por riesgos de *locking*/`fsync` en sistema de archivos de red y porque WAL no funciona sobre *network filesystems*.
+  * *Volumen EBS adjunto a una tarea Fargate:* Descartado porque un volumen EBS de servicio no se puede reutilizar entre tareas (se crea nuevo o desde un snapshot y se elimina al terminar la tarea), por lo que no sirve como *backend store* persistente.
+  * *RDS administrado (MySQL/PostgreSQL) como backend store:* Descartado por el costo fijo y la complejidad operativa innecesarios para el alcance del portafolio.
+* **Consecuencias:**
+  * *Ventajas:* Es la opción de menor riesgo y bajo costo; el historial de MLflow persiste al detener/iniciar la EC2; los artefactos permanecen en S3 y los respaldos por *snapshots* de EBS son reproducibles; sin IP pública.
+  * *Trade-offs:* No admite múltiples escritores concurrentes (uso *single-writer* de bajo tráfico); requiere disciplina manual de *snapshots*/respaldo y gestión del ciclo de vida de la EC2 y de SQLite; MLflow no está disponible mientras la instancia está detenida.
+
+---
+
+## ADR-006: Modo demo: stack público apagado/destruido fuera de demos y stacks CDK separados
+* **Estado:** Aceptado (2026-12-19)
+* **Contexto:** El stack público (ALB + `Serving Service` en ECS Fargate consumido por AWS Amplify) se necesita únicamente durante demos, no de forma continua. El ALB no tiene estado "apagado": factura por hora mientras existe, por lo que evitar su costo exige destruirlo y recrearlo (`cdk destroy` / `cdk deploy`). Al recrearlo cambia su DNS, por lo que Amplify debe actualizar su variable de entorno con la URL de la API o usarse un dominio estable (p. ej., Route53 alias). Además, los **VPC Interface Endpoints** facturan por hora mientras existen aunque no haya tareas; para lograr un costo casi nulo en reposo, el stack de red/cómputo privado (incluidos sus endpoints) también debe poder destruirse. El **core/estado** siempre activo (S3, Lambda de ingesta, EventBridge/IAM) es económico y puede permanecer; el **S3 Gateway Endpoint** es gratuito.
+* **Decisión:** Organizar CDK en stacks independientes: `core/state` (S3, IAM, Lambda/EventBridge), `private network/compute` y `public-demo` (ALB + Serving). El stack `public-demo` se despliega solo durante demos y se destruye al terminar; el cambio de DNS del ALB se maneja actualizando la variable de entorno en Amplify o mediante un dominio estable/Route53 alias, con un procedimiento documentado. Destruir el stack de red/cómputo privado y sus endpoints cuando no esté en uso para obtener costo casi nulo en reposo, manteniendo `core/state` activo.
+* **Alternativas consideradas:**
+  * *Mantener el ALB siempre activo:* Descartado por su costo horario fijo, ya que no existe un estado "apagado".
+  * *NAT Gateway para egreso:* Ya descartado en ADR-002 por su costo fijo mensual innecesario.
+  * *Dejar los VPC Interface Endpoints siempre activos:* Descartado porque facturan por hora aun sin tareas desplegadas.
+* **Consecuencias:**
+  * *Ventajas:* Costo casi nulo en reposo; separación limpia entre el demo público y los datos/estado; el `core/state` (S3, ingesta, EventBridge/IAM) permanece independiente del demo; sin NAT Gateway.
+  * *Trade-offs:* Recrear el demo cambia el DNS del ALB y exige actualizar Amplify o mantener un dominio estable; el despliegue y desarme del demo requiere un procedimiento documentado; mientras el stack privado/endpoints está destruido, sus componentes no están disponibles y deben redesplegarse antes de usarlos.
